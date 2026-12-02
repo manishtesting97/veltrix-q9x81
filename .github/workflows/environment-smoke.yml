@@ -1,0 +1,23 @@
+name: Linux environment smoke test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  environment:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check Python, FFmpeg and FFprobe
+        shell: bash
+        run: |
+          python3 -c 'import fcntl, resource, sys; assert sys.version_info >= (3, 10)'
+          command -v ffmpeg
+          command -v ffprobe
+          scratch="$(mktemp -d)"
+          trap 'rm -f -- "$scratch/tone.wav"; rmdir -- "$scratch"' EXIT
+          ffmpeg -nostdin -v error -f lavfi -i 'sine=frequency=440:duration=0.1' "$scratch/tone.wav"
+          ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of json "$scratch/tone.wav" |
+            python3 -c 'import json, sys; assert json.load(sys.stdin)["streams"][0]["codec_name"] == "pcm_s16le"'

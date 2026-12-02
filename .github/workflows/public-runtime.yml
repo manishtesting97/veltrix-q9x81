@@ -1,0 +1,106 @@
+name: Hosted runtime
+run-name: Runtime job ${{ inputs.job }}
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: Opaque job identifier
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: approved-runtime
+  cancel-in-progress: false
+jobs:
+  runtime:
+    name: Hosted runtime
+    if: >-
+      github.event.repository.private == false &&
+      github.repository_id == vars.RUNTIME_REPO_ID &&
+      github.ref_protected == true &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      github.sha == vars.RUNTIME_APPROVED_SHA &&
+      vars.RUNTIME_ENABLED == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: approved-runtime
+    steps:
+      - name: Refuse debug logging
+        env:
+          DEBUG: ${{ runner.debug }}
+        run: test "$DEBUG" != 1
+      - name: Validate request
+        env:
+          JOB_ID: ${{ inputs.job }}
+          CORE_APP_ID: ${{ secrets.CORE_APP_ID }}
+          CORE_OWNER: ${{ secrets.CORE_OWNER }}
+          CORE_REPOSITORY: ${{ secrets.CORE_REPOSITORY }}
+        run: |
+          [[ "$JOB_ID" =~ ^[a-f0-9]{16}$ ]]
+          [[ "$CORE_APP_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$CORE_OWNER" =~ ^[a-zA-Z0-9-]+$ && "$CORE_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+$ ]]
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.23.5'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12.15'
+      - name: Authorize approved job
+        id: app
+        uses: actions/create-github-app-token@f8d387b68d61c58ab83c6c016672934102569859
+        with:
+          app-id: ${{ secrets.CORE_APP_ID }}
+          private-key: ${{ secrets.CORE_APP_PRIVATE_KEY }}
+          owner: ${{ secrets.CORE_OWNER }}
+          repositories: ${{ secrets.CORE_REPOSITORY }}
+          permission-contents: write
+      - name: Execute approved job and deliver result
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          CORE_OWNER: ${{ secrets.CORE_OWNER }}
+          CORE_REPOSITORY: ${{ secrets.CORE_REPOSITORY }}
+          CORE_ID: ${{ secrets.CORE_ID }}
+          CORE_SHA: ${{ secrets.CORE_SHA }}
+          CORE_ENTRY: ${{ secrets.CORE_ENTRY }}
+          JOB_ID: ${{ inputs.job }}
+        run: |
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/core-XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          export VRS_PRIVATE_WORK="$work"
+          if bash -euo pipefail -s >/dev/null 2>&1 <<'PRIVATE_SCRIPT'
+          stage() { printf '%s\n' "$1" > "$VRS_PRIVATE_WORK/stage"; }
+          stage core-identity
+          {
+            [[ "$CORE_OWNER" =~ ^[a-zA-Z0-9-]+$ && "$CORE_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+$ ]]
+            [[ "$CORE_SHA" =~ ^[a-f0-9]{40}$ && "$CORE_ID" =~ ^[0-9]+$ ]]
+            [[ "$CORE_ENTRY" == cloud.public_job ]]
+            slug="$CORE_OWNER/$CORE_REPOSITORY"
+            metadata="$(gh api "repos/$slug")"
+            jq -e --arg id "$CORE_ID" '.private == true and .visibility == "private" and (.id|tostring) == $id' <<<"$metadata"
+            branch="$(jq -er .default_branch <<<"$metadata" | jq -sRr 'rtrimstr("\n")|@uri')"
+            gh api "repos/$slug/branches/$branch" |
+              jq -e --arg sha "$CORE_SHA" '.protected == true and .commit.sha == $sha'
+            stage core-checkout
+            mkdir "$VRS_PRIVATE_WORK/source"
+            cd "$VRS_PRIVATE_WORK/source"
+            git init --quiet
+            auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+            git -c "http.https://github.com/.extraheader=Authorization: Basic $auth" -c http.followRedirects=false \
+              fetch --quiet --depth=1 "https://github.com/$slug.git" "$CORE_SHA"
+            git checkout --quiet --detach FETCH_HEAD
+            [[ "$(git rev-parse HEAD)" == "$CORE_SHA" ]]
+            stage private-execution
+            python3 -m "$CORE_ENTRY" "$JOB_ID" "$GITHUB_RUN_ID" </dev/null
+          }
+          PRIVATE_SCRIPT
+          then
+            echo "Job succeeded."
+          else
+            stage="$(cat "$work/stage" 2>/dev/null || true)"
+            case "$stage" in
+              core-identity|core-checkout|private-execution) echo "Job failed: $stage" ;;
+              *) echo "Job failed: runtime-initialization" ;;
+            esac
+            exit 1
+          fi
